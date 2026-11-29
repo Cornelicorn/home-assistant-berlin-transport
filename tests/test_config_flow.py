@@ -56,6 +56,7 @@ from .common import (
     location,
     mock_locations,
     mock_stop,
+    mock_unknown_stop,
 )
 
 PANKOW = location("900130002", "S+U Pankow")
@@ -522,6 +523,52 @@ async def test_search_direction_errors(
     assert result["errors"] == {"base": "cannot_connect"}
 
 
+async def test_typed_stop_the_api_does_not_know(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    unknown = "900999999"
+    mock_search(aioclient_mock, "Schönhauser", SEARCH_RESULTS)
+    mock_search(aioclient_mock, "Nowhere", [])
+    mock_unknown_stop(aioclient_mock, unknown)
+    subentries = hass.config_entries.subentries
+    result = await start_stop_flow(hass, config_entry)
+    result = await subentries.async_configure(
+        result["flow_id"], {CONF_SEARCH: "Schönhauser"}
+    )
+    result = await subentries.async_configure(
+        result["flow_id"], {CONF_SELECTED_STOP: STOP_LABEL}
+    )
+
+    # A typed stop id without a name is kept, and shown as the bare id.
+    result = await subentries.async_configure(
+        result["flow_id"], {CONF_DEPARTURES_DIRECTION: [unknown]}
+    )
+    assert result["step_id"] == CONF_DEPARTURES_DIRECTION
+    assert select_options(result, CONF_DEPARTURES_DIRECTION) == [
+        {"value": unknown, "label": unknown},
+    ]
+
+    # Its name is only looked up once, not again on every page it is shown on.
+    result = await subentries.async_configure(
+        result["flow_id"],
+        {CONF_DEPARTURES_DIRECTION: [unknown], CONF_SEARCH: "Nowhere"},
+    )
+    assert result["errors"] == {CONF_SEARCH: "no_stops_found"}
+    lookups = [
+        call
+        for call in aioclient_mock.mock_calls
+        if call[1].path == f"/stops/{unknown}"
+    ]
+    assert len(lookups) == 1
+
+    result = await subentries.async_configure(
+        result["flow_id"], {CONF_DEPARTURES_DIRECTION: [unknown]}
+    )
+    assert result["step_id"] == CONF_DEPARTURES_EXCLUDED_STOPS
+
+
 # Reconfiguring a stop
 
 
@@ -647,3 +694,31 @@ async def test_reconfigure_stop_of_older_version(
     assert select_options(result, CONF_DEPARTURES_DIRECTION) == [
         {"value": PANKOW["id"], "label": "S+U Pankow [900130002]"},
     ]
+
+
+async def test_reconfigure_stop_changes_duration(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    stored = {**STOP_DATA, CONF_DEPARTURES_DURATION: 30}
+    entry = hub_entry({SUBENTRY_ID: copy.deepcopy(stored)})
+    entry.add_to_hass(hass)
+    mock_stop(aioclient_mock, STOP_ID, STOP_NAME, ["U2"])
+    subentries = hass.config_entries.subentries
+    result = await subentries.async_init(
+        (entry.entry_id, SUBENTRY_TYPE_STOP),
+        context={"source": SOURCE_RECONFIGURE, "subentry_id": SUBENTRY_ID},
+    )
+    result = await subentries.async_configure(result["flow_id"], {})
+    result = await subentries.async_configure(result["flow_id"], {})
+    assert result["step_id"] == "details"
+
+    # Unlike a cleared duration, a duration in the input is stored.
+    result = await subentries.async_configure(
+        result["flow_id"], {CONF_DEPARTURES_DURATION: 45}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert entry.subentries[SUBENTRY_ID].data == {
+        **stored,
+        CONF_DEPARTURES_DURATION: 45,
+    }
